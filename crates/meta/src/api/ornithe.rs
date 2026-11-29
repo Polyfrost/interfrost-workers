@@ -65,6 +65,8 @@ pub async fn fetch(
 	};
 	let libraries_changed = template_libraries_changed(&game_libraries, &semaphore).await?;
 
+	let natives_changed = add_windows_arm64(&mut game_libraries);
+
 	let (new_loaders, mut new_games) =
 		changed_versions(existing_manifest.as_ref(), &loaders, &intermediaries);
 
@@ -90,6 +92,7 @@ pub async fn fetch(
 
 	if stale_arguments
 		|| libraries_changed
+		|| natives_changed
 		|| game_libraries.values().flatten().any(|library| {
 			lwjgl
 				.as_deref()
@@ -126,6 +129,8 @@ pub async fn fetch(
 			game_libraries.insert(game.version.clone(), libraries);
 		}
 	}
+
+	add_windows_arm64(&mut game_libraries);
 
 	if let Some(lwjgl) = &lwjgl {
 		upgrade_lwjgl(&mut game_libraries, lwjgl, &semaphore).await?;
@@ -328,6 +333,25 @@ fn legacy_fabric_lwjgl(library: &Library) -> Option<&str> {
 		.rsplit(':')
 		.next()
 		.filter(|version| version.contains("+legacyfabric."))
+}
+
+fn add_windows_arm64(game_libraries: &mut HashMap<String, Vec<Library>>) -> bool {
+	let mut changed = false;
+
+	for library in game_libraries.values_mut().flatten() {
+		if legacy_fabric_lwjgl(library).is_none() {
+			continue;
+		}
+		let Some(natives) = &mut library.natives else {
+			continue;
+		};
+		let Some(windows) = natives.get(&Os::Windows).cloned() else {
+			continue;
+		};
+		changed |= natives.insert(Os::WindowsArm64, windows.clone()) != Some(windows);
+	}
+
+	changed
 }
 
 async fn upgrade_lwjgl(
@@ -989,6 +1013,38 @@ mod tests {
 		);
 		assert_eq!(library_names(&same), library_names(&cached));
 		assert_ne!(library_names(&added), library_names(&cached));
+	}
+
+	#[test]
+	fn legacy_fabric_natives_gain_windows_arm64_once() {
+		let mut game_libraries = HashMap::from([(
+			"1.8.9".to_string(),
+			serde_json::from_str::<Vec<Library>>(
+				r#"[
+					{ "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4+legacyfabric.15", "natives": { "windows": "natives-windows" } },
+					{ "name": "net.java.jinput:jinput-platform:2.0.5", "natives": { "windows": "natives-windows" } }
+				]"#,
+			)
+			.unwrap(),
+		)]);
+
+		assert!(add_windows_arm64(&mut game_libraries));
+		assert!(!add_windows_arm64(&mut game_libraries));
+
+		let [lwjgl, jinput] = game_libraries["1.8.9"].as_slice() else {
+			panic!("libraries were added or removed");
+		};
+		assert_eq!(
+			lwjgl.natives.as_ref().unwrap()[&Os::WindowsArm64],
+			"natives-windows"
+		);
+		assert!(
+			!jinput
+				.natives
+				.as_ref()
+				.unwrap()
+				.contains_key(&Os::WindowsArm64)
+		);
 	}
 
 	#[test]

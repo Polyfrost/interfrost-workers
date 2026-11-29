@@ -4954,5 +4954,123 @@
 				]
 			}
 		]
+	},
+	{
+		"_comment": "Use Legacy Fabric LWJGL on windows-arm64",
+		"match": [
+			"org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209"
+		],
+		"override": {
+			"rules": [
+				{
+					"action": "disallow",
+					"os": {
+						"name": "windows-arm64"
+					}
+				}
+			]
+		},
+		"additionalLibraries": [
+			{
+				"downloads": {
+					"artifact": {
+						"sha1": "79f6fff1b28e0299326dc310b994a5e93779b38e",
+						"size": 1081488,
+						"url": "https://maven.legacyfabric.net/org/lwjgl/lwjgl/lwjgl/2.9.4+legacyfabric.18/lwjgl-2.9.4+legacyfabric.18.jar"
+					}
+				},
+				"name": "org.lwjgl.lwjgl:lwjgl:2.9.4+legacyfabric.18",
+				"rules": [
+					{
+						"action": "allow",
+						"os": {
+							"name": "windows-arm64"
+						}
+					}
+				]
+			}
+		]
+	},
+	{
+		"_comment": "Use Legacy Fabric LWJGL on windows-arm64",
+		"match": [
+			"org.lwjgl.lwjgl:lwjgl_util:2.9.4-nightly-20150209"
+		],
+		"override": {
+			"rules": [
+				{
+					"action": "disallow",
+					"os": {
+						"name": "windows-arm64"
+					}
+				}
+			]
+		},
+		"additionalLibraries": [
+			{
+				"downloads": {
+					"artifact": {
+						"sha1": "867f59f4e94163e420fac1336799cf137ea8e9c0",
+						"size": 180575,
+						"url": "https://maven.legacyfabric.net/org/lwjgl/lwjgl/lwjgl_util/2.9.4+legacyfabric.18/lwjgl_util-2.9.4+legacyfabric.18.jar"
+					}
+				},
+				"name": "org.lwjgl.lwjgl:lwjgl_util:2.9.4+legacyfabric.18",
+				"rules": [
+					{
+						"action": "allow",
+						"os": {
+							"name": "windows-arm64"
+						}
+					}
+				]
+			}
+		]
+	},
+	{
+		"_comment": "Use Legacy Fabric LWJGL on windows-arm64",
+		"match": [
+			"org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly-20150209"
+		],
+		"override": {
+			"rules": [
+				{
+					"action": "disallow",
+					"os": {
+						"name": "windows-arm64"
+					}
+				}
+			]
+		},
+		"additionalLibraries": [
+			{
+				"downloads": {
+					"classifiers": {
+						"natives-windows": {
+							"sha1": "e8d2adfd584efeb837f61e2914c979fd2c40e880",
+							"size": 2491157,
+							"url": "https://maven.legacyfabric.net/org/lwjgl/lwjgl/lwjgl-platform/2.9.4+legacyfabric.18/lwjgl-platform-2.9.4+legacyfabric.18-natives-windows.jar"
+						}
+					}
+				},
+				"name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4+legacyfabric.18",
+				"rules": [
+					{
+						"action": "allow",
+						"os": {
+							"name": "windows-arm64"
+						}
+					}
+				],
+				"extract": {
+					"exclude": [
+						"META-INF/"
+					]
+				},
+				"natives": {
+					"windows-arm64": "natives-windows"
+				}
+			}
+		]
 	}
 ]

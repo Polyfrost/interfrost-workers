@@ -1,0 +1,38 @@
+{
+	"_comment": "Use Legacy Fabric LWJGL on windows-arm64",
+	"match": [
+		"org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209"
+	],
+	"override": {
+		"rules": [
+			{
+				"action": "disallow",
+				"os": {
+					"name": "windows-arm64"
+				}
+			}
+		]
+	},
+	"additionalLibraries": [
+		{
+			"downloads": {
+				"artifact": {
+					"sha1": "79f6fff1b28e0299326dc310b994a5e93779b38e",
+					"size": 1081488,
+					"url": "https://maven.legacyfabric.net/org/lwjgl/lwjgl/lwjgl/2.9.4+legacyfabric.18/lwjgl-2.9.4+legacyfabric.18.jar"
+				}
+			},
+			"name": "org.lwjgl.lwjgl:lwjgl:2.9.4+legacyfabric.18",
+			"rules": [
+				{
+					"action": "allow",
+					"os": {
+						"name": "windows-arm64"
+					}
+				}
+			],
+			"include_in_classpath": true,
+			"downloadable": true
+		}
+	]
+}
