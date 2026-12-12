@@ -1,7 +1,7 @@
 use crate::utils::{download_file, fetch_json, format_url, sha1_async};
 use interfrost::api::minecraft::{
-	Argument, ArgumentType, Library, VERSION_MANIFEST_URL, VersionInfo, VersionManifest,
-	merge_partial_library,
+	Argument, ArgumentType, Library, LoggingConfiguration, VERSION_MANIFEST_URL, VersionInfo,
+	VersionManifest, merge_partial_library,
 };
 use meta_patcher::patch::LibraryPatch;
 use std::collections::HashMap;
@@ -13,6 +13,38 @@ const LIBRARY_PATCHES: &[u8] = include_bytes!("../../library.json");
 /// Works around CVE-2026-114938, an out-of-bounds write in `HotSpot`'s AVX-512 `Base64` decoder
 pub const DISABLE_BASE64_INTRINSICS: &str = "-XX:-UseBASE64Intrinsics";
 const BASE64_INTRINSICS_MIN_JAVA: u32 = 17;
+
+/// Mojang's legacy hosts serve the same files as `piston-*`, but some networks fail the TLS handshake for them
+const PISTON_HOSTS: &[(&str, &str)] = &[
+	(
+		"https://launchermeta.mojang.com/",
+		"https://piston-meta.mojang.com/",
+	),
+	(
+		"https://launcher.mojang.com/v1/objects/",
+		"https://piston-data.mojang.com/v1/objects/",
+	),
+];
+
+fn use_piston_host(url: &mut String) {
+	if let Some((rest, piston)) = PISTON_HOSTS
+		.iter()
+		.find_map(|(legacy, piston)| Some((url.strip_prefix(legacy)?, piston)))
+	{
+		*url = format!("{piston}{rest}");
+	}
+}
+
+pub fn use_piston_hosts(version: &mut VersionInfo) {
+	use_piston_host(&mut version.asset_index.url);
+	for download in version.downloads.values_mut() {
+		use_piston_host(&mut download.url);
+	}
+	for config in version.logging.iter_mut().flat_map(HashMap::values_mut) {
+		let LoggingConfiguration::Log4j2Xml { file, .. } = config;
+		use_piston_host(&mut file.url);
+	}
+}
 
 pub fn disable_base64_intrinsics(
 	arguments: &mut HashMap<ArgumentType, Vec<Argument>>,
@@ -53,9 +85,17 @@ pub async fn fetch(
 		"minecraft/v{}/library-patches-sha1.json",
 		interfrost::api::minecraft::CURRENT_FORMAT_VERSION
 	);
-	// the JVM flag is part of the hash so changing it regenerates every cached version
+	// the JVM flag and host rewrites are part of the hash so changing them regenerates every cached version
 	let patches_hash = sha1_async(bytes::Bytes::from(
-		[LIBRARY_PATCHES, DISABLE_BASE64_INTRINSICS.as_bytes()].concat(),
+		[LIBRARY_PATCHES, DISABLE_BASE64_INTRINSICS.as_bytes()]
+			.into_iter()
+			.chain(
+				PISTON_HOSTS
+					.iter()
+					.flat_map(|(legacy, piston)| [legacy.as_bytes(), piston.as_bytes()]),
+			)
+			.collect::<Vec<_>>()
+			.concat(),
 	))
 	.await?;
 	let patches_unchanged = fetch_json::<String>(&format_url(&patches_hash_path), &semaphore)
@@ -123,6 +163,8 @@ pub async fn fetch(
 					}
 					x.libraries = new_libraries;
 				}
+
+				use_piston_hosts(&mut x);
 
 				if let Some(java) = &x.java_version {
 					disable_base64_intrinsics(
@@ -284,5 +326,83 @@ mod tests {
 		assert!(jvm(16).is_empty());
 		assert_eq!(jvm(17), [DISABLE_BASE64_INTRINSICS]);
 		assert_eq!(jvm(25), [DISABLE_BASE64_INTRINSICS]);
+	}
+
+	#[test]
+	fn legacy_mojang_hosts_use_piston() {
+		let mut version: VersionInfo = serde_json::from_str(
+			r#"{
+			  "assetIndex": {
+			    "id": "1.8",
+			    "sha1": "f6ad102bcaa53b1a58358f16e376d548d44933ec",
+			    "size": 78494,
+			    "totalSize": 114885064,
+			    "url": "https://launchermeta.mojang.com/v1/packages/f6ad102bcaa53b1a58358f16e376d548d44933ec/1.8.json"
+			  },
+			  "assets": "1.8",
+			  "downloads": {
+			    "client": {
+			      "sha1": "3870888a6c3d349d3771a3e9d16c9bf5e076b908",
+			      "size": 8461484,
+			      "url": "https://launcher.mojang.com/v1/objects/3870888a6c3d349d3771a3e9d16c9bf5e076b908/client.jar"
+			    },
+			    "windows_server": {
+			      "sha1": "5143618265b8a2d1d28bcadf206b7327738c2670",
+			      "size": 8714995,
+			      "url": "https://launcher.mojang.com/v1/objects/5143618265b8a2d1d28bcadf206b7327738c2670/windows_server.exe"
+			    },
+			    "server": {
+			      "sha1": "b58b2ceb36e01bcd8dbf49c8fb66c55a9f0676cd",
+			      "size": 8320755,
+			      "url": "https://launcher.mojang.com/v1/objects/b58b2ceb36e01bcd8dbf49c8fb66c55a9f0676cd/server.jar"
+			    }
+			  },
+			  "id": "1.8.9",
+			  "javaVersion": {
+			    "component": "jre-legacy",
+			    "majorVersion": 8
+			  },
+			  "libraries": [],
+			  "logging": {
+			    "client": {
+			      "type": "log4j2-xml",
+			      "argument": "-Dlog4j.configurationFile=${path}",
+			      "file": {
+			        "id": "client-1.7.xml",
+			        "sha1": "50c9cc4af6d853d9fc137c84bcd153e2bd3a9a82",
+			        "size": 966,
+			        "url": "https://launcher.mojang.com/v1/objects/50c9cc4af6d853d9fc137c84bcd153e2bd3a9a82/client-1.7.xml"
+			      }
+			    }
+			  },
+			  "mainClass": "net.minecraft.client.main.Main",
+			  "minimumLauncherVersion": 14,
+			  "releaseTime": "2015-12-03T09:24:39Z",
+			  "time": "2015-12-03T09:24:39Z",
+			  "type": "release"
+			}"#,
+		)
+		.unwrap();
+		use_piston_hosts(&mut version);
+		let json = serde_json::to_string(&version).unwrap();
+		assert!(!json.contains("launchermeta.mojang.com"));
+		assert!(!json.contains("launcher.mojang.com"));
+		assert_eq!(
+			version.asset_index.url,
+			"https://piston-meta.mojang.com/v1/packages/f6ad102bcaa53b1a58358f16e376d548d44933ec/1.8.json"
+		);
+	}
+
+	#[test]
+	fn other_urls_are_unchanged() {
+		for url in [
+			"https://piston-data.mojang.com/v1/objects/abc/client.jar",
+			"https://launcher.mojang.com/download/Minecraft.exe",
+			"http://launchermeta.mojang.com/v1/packages/abc/1.8.json",
+		] {
+			let mut rewritten = url.to_string();
+			use_piston_host(&mut rewritten);
+			assert_eq!(rewritten, url);
+		}
 	}
 }
