@@ -7,6 +7,7 @@
 - Ornithe profiles pass `-XstartOnFirstThread` on macOS.
 - Ornithe profiles use the latest Legacy Fabric LWJGL 2 build instead of the one Ornithe pins; a newer release regenerates every profile.
 - Bump `CURRENT_ORNITHE_FORMAT_VERSION` to `1` so every Ornithe profile is regenerated with the new field.
+- Minecraft versions download from `piston-meta`/`piston-data` instead of `launchermeta.mojang.com`/`launcher.mojang.com`, which some networks fail to connect to. Every version is regenerated.
 
 ## `1.3.1`
 
