@@ -303,6 +303,9 @@ pub fn merge_partial_version(partial: PartialVersionInfo, merge: VersionInfo) ->
 pub struct Manifest {
 	/// The game versions the mod loader supports
 	pub game_versions: Vec<Version>,
+	/// Whether every profile in this manifest was published with library sha1 and size
+	#[serde(default)]
+	pub libraries_pinned: bool,
 }
 
 #[cfg_attr(feature = "specta", derive(specta::Type))]
