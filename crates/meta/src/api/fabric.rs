@@ -64,6 +64,23 @@ async fn fetch(
 		crate::utils::fetch_json::<FabricVersions>(&format!("{meta_url}/versions"), &semaphore)
 			.await?;
 
+	let unpinned = match fabric_manifest.loader.first() {
+		Some(loader) => crate::utils::fetch_json::<PartialVersionInfo>(
+			&crate::utils::format_url(&format!(
+				"{mod_loader}/v{format_version}/versions/{}.json",
+				loader.version
+			)),
+			&semaphore,
+		)
+		.await
+		.is_ok_and(|profile| {
+			profile.libraries.iter().any(|lib| {
+				!lib.name.contains(DUMMY_REPLACE_STRING) && crate::utils::is_unpinned(lib)
+			})
+		}),
+		None => false,
+	};
+
 	// check our manifest to find new loader versions, intermediary artifacts, and game versions.
 	let (fetch_fabric_versions, fetch_intermediary_versions, has_new_game_versions) =
 		if let Some(existing_manifest) = existing_manifest {
@@ -118,6 +135,16 @@ async fn fetch(
 			)
 		};
 
+	let fetch_fabric_versions = if unpinned {
+		fabric_manifest
+			.loader
+			.iter()
+			.filter(|x| !skip_versions.contains(&&*x.version))
+			.collect()
+	} else {
+		fetch_fabric_versions
+	};
+
 	if !fetch_intermediary_versions.is_empty() {
 		for x in &fetch_intermediary_versions {
 			crate::utils::insert_mirrored_artifact(
@@ -150,45 +177,51 @@ async fn fetch(
 		.map(|x| serde_json::from_slice(&x))
 		.collect::<Result<Vec<PartialVersionInfo>, serde_json::Error>>()?;
 
-		let patched_version_manifests = fabric_version_manifests
-			.into_iter()
-			.map(|mut version_info| {
-				for lib in &mut version_info.libraries {
-					let new_name = lib.name.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
+		let hashes = crate::utils::LibraryHashes::new();
+		let patched_version_manifests =
+			futures::future::try_join_all(fabric_version_manifests.into_iter().map(
+				|mut version_info| {
+					let (semaphore, hashes) = (&semaphore, &hashes);
+					async move {
+						for lib in &mut version_info.libraries {
+							let new_name =
+								lib.name.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
 
-					// `net.minecraft.launchwrapper:1.12` isn't present on fabric's maven server.
-					// we hard code this to fetch it from mojang's servers
-					if &*lib.name == "net.minecraft:launchwrapper:1.12" {
-						lib.url = Some("https://libraries.minecraft.net/".to_string());
+							// `net.minecraft.launchwrapper:1.12` isn't present on fabric's maven server.
+							// we hard code this to fetch it from mojang's servers
+							if &*lib.name == "net.minecraft:launchwrapper:1.12" {
+								lib.url = Some("https://libraries.minecraft.net/".to_string());
+							}
+
+							// if a library isn't an intermediary, we can add it to `mirror_artifacts`
+							// to mirror on the s3 server, for redundancy
+							if lib.name == new_name {
+								crate::utils::pin_library(
+									lib,
+									maven_url,
+									hashes,
+									semaphore,
+									mirror_artifacts,
+								)
+								.await?;
+							} else {
+								lib.name = new_name;
+								lib.url = Some(crate::utils::format_url("maven/"));
+							}
+						}
+
+						version_info.id = version_info
+							.id
+							.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
+						version_info.inherits_from = version_info
+							.inherits_from
+							.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
+
+						crate::utils::Result::Ok(version_info)
 					}
-
-					// if a library isn't an intermediary, we can add it to `mirror_artifacts`
-					// to mirror on the s3 server, for redundancy
-					if lib.name == new_name {
-						crate::utils::insert_mirrored_artifact(
-							&new_name,
-							None,
-							vec![lib.url.clone().unwrap_or_else(|| maven_url.to_string())],
-							false,
-							mirror_artifacts,
-						)?;
-					} else {
-						lib.name = new_name;
-					}
-
-					lib.url = Some(crate::utils::format_url("maven/"));
-				}
-
-				version_info.id = version_info
-					.id
-					.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
-				version_info.inherits_from = version_info
-					.inherits_from
-					.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
-
-				Ok(version_info)
-			})
-			.collect::<crate::utils::Result<Vec<_>>>()?;
+				},
+			))
+			.await?;
 		let serialized_version_manifests = patched_version_manifests
 			.iter()
 			.map(|x| serde_json::to_vec(x).map(Bytes::from))

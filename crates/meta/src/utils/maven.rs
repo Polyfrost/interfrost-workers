@@ -1,4 +1,6 @@
 use crate::utils::prelude::*;
+use interfrost::api::minecraft::{Library, LibraryDownload, LibraryDownloads};
+use interfrost::utils::get_path_from_artifact;
 use s3::creds::Credentials;
 use s3::{Bucket, Region};
 
@@ -213,4 +215,116 @@ pub async fn fetch_xml<T: DeserializeOwned>(
 #[must_use]
 pub fn format_url(path: &str) -> String {
 	format!("{}/{}", &*dotenvy::var("BASE_URL").unwrap(), path)
+}
+
+pub type LibraryHashes = DashMap<String, Arc<tokio::sync::OnceCell<(String, u32)>>>;
+
+#[must_use]
+pub fn is_unpinned(library: &Library) -> bool {
+	library.downloadable && library.downloads.is_none()
+}
+
+pub async fn pin_library(
+	library: &mut Library,
+	fallback_maven: &str,
+	hashes: &LibraryHashes,
+	semaphore: &Arc<Semaphore>,
+	mirror_artifacts: &crate::MirrorArtifacts,
+) -> crate::utils::Result<()> {
+	if !is_unpinned(library) {
+		return Ok(());
+	}
+
+	let source = library
+		.url
+		.clone()
+		.unwrap_or_else(|| fallback_maven.to_string());
+	let cell = hashes.entry(library.name.clone()).or_default().clone();
+	let (sha1, size) = cell
+		.get_or_try_init(|| async {
+			let path = get_path_from_artifact(&library.name)?;
+			let bytes = download_file(&format!("{source}{path}"), None, semaphore).await?;
+			let size = u32::try_from(bytes.len()).map_err(|_| {
+				crate::utils::ErrorKind::InvalidInput(format!("{} is too large", library.name))
+			})?;
+			crate::utils::Result::Ok((sha1_async(bytes).await?, size))
+		})
+		.await?
+		.clone();
+
+	pin_download(library, sha1, size, source, mirror_artifacts)
+}
+
+fn pin_download(
+	library: &mut Library,
+	sha1: String,
+	size: u32,
+	source: String,
+	mirror_artifacts: &crate::MirrorArtifacts,
+) -> crate::utils::Result<()> {
+	let path = get_path_from_artifact(&library.name)?;
+	crate::utils::insert_mirrored_artifact(
+		&library.name,
+		Some(sha1.clone()),
+		vec![source],
+		false,
+		mirror_artifacts,
+	)?;
+
+	library.url = Some(format_url("maven/"));
+	library.downloads = Some(LibraryDownloads {
+		artifact: Some(LibraryDownload {
+			url: format_url(&format!("maven/{path}")),
+			path: Some(path),
+			sha1,
+			size,
+		}),
+		classifiers: None,
+	});
+
+	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_pinned_library_points_at_our_maven_with_its_hash() {
+		unsafe { std::env::set_var("BASE_URL", "https://meta.example") };
+		let mirror_artifacts = crate::MirrorArtifacts::new();
+		let mut library = serde_json::from_str::<Library>(
+			r#"{ "name": "net.fabricmc:fabric-loader:0.20.1", "url": "https://maven.fabricmc.net/" }"#,
+		)
+		.unwrap();
+		assert!(is_unpinned(&library));
+
+		pin_download(
+			&mut library,
+			"abc".to_string(),
+			42,
+			"https://maven.fabricmc.net/".to_string(),
+			&mirror_artifacts,
+		)
+		.unwrap();
+
+		assert!(!is_unpinned(&library));
+		let artifact = library.downloads.unwrap().artifact.unwrap();
+		assert_eq!(artifact.sha1, "abc");
+		assert_eq!(artifact.size, 42);
+		assert_eq!(
+			artifact.url,
+			"https://meta.example/maven/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar"
+		);
+		assert_eq!(library.url.as_deref(), Some("https://meta.example/maven/"));
+
+		let mirror = mirror_artifacts
+			.get("net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar")
+			.unwrap();
+		assert_eq!(mirror.sha1.as_deref(), Some("abc"));
+		assert!(mirror.mirrors.contains(&crate::utils::Mirror {
+			path: "https://maven.fabricmc.net/".to_string(),
+			entire_url: false,
+		}));
+	}
 }

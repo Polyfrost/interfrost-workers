@@ -63,7 +63,12 @@ pub async fn fetch(
 			None
 		}
 	};
-	let libraries_changed = template_libraries_changed(&game_libraries, &semaphore).await?;
+	let libraries_changed = template_libraries_changed(&game_libraries, &semaphore).await?
+		|| game_libraries
+			.values()
+			.flatten()
+			.any(crate::utils::is_unpinned);
+	let hashes = crate::utils::LibraryHashes::new();
 
 	let natives_changed = add_windows_arm64(&mut game_libraries);
 
@@ -80,7 +85,9 @@ pub async fn fetch(
 		)
 		.await
 		.is_ok_and(|profile| {
-			!starts_on_first_thread(&profile, &Os::OsxArm64)
+			profile.libraries.iter().any(|library| {
+				!library.name.starts_with(INTERMEDIARY_GROUP) && crate::utils::is_unpinned(library)
+			}) || !starts_on_first_thread(&profile, &Os::OsxArm64)
 				|| disables_base64_intrinsics(profile.arguments.as_ref())
 					!= disables_base64_intrinsics(Some(&retarget_arguments(
 						None,
@@ -121,7 +128,7 @@ pub async fn fetch(
 		let fetched = futures::future::try_join_all(
 			batch
 				.iter()
-				.map(|game| fetch_game_libraries(game, &semaphore, mirror_artifacts)),
+				.map(|game| fetch_game_libraries(game, &semaphore, &hashes, mirror_artifacts)),
 		)
 		.await?;
 
@@ -165,7 +172,14 @@ pub async fn fetch(
 				.retain(|library| !library.name.starts_with(INTERMEDIARY_GROUP));
 
 			for library in &mut profile.libraries {
-				mirror_library(library, MAVEN_URL, mirror_artifacts)?;
+				crate::utils::pin_library(
+					library,
+					MAVEN_URL,
+					&hashes,
+					&semaphore,
+					mirror_artifacts,
+				)
+				.await?;
 			}
 
 			base_profiles.insert(loader.version.clone(), profile);
@@ -275,6 +289,7 @@ fn changed_versions<'a>(
 async fn fetch_game_libraries(
 	game: &OrnitheVersion,
 	semaphore: &Arc<Semaphore>,
+	hashes: &crate::utils::LibraryHashes,
 	mirror_artifacts: &crate::MirrorArtifacts,
 ) -> crate::utils::Result<Vec<Library>> {
 	let mut libraries = crate::utils::fetch_json::<Vec<Library>>(
@@ -297,11 +312,14 @@ async fn fetch_game_libraries(
 	libraries.extend(manifest.libraries.into_iter().filter(is_upgraded_lwjgl));
 
 	for library in &mut libraries {
-		mirror_library(
+		crate::utils::pin_library(
 			library,
 			"https://libraries.minecraft.net/",
+			hashes,
+			semaphore,
 			mirror_artifacts,
-		)?;
+		)
+		.await?;
 	}
 
 	crate::utils::insert_mirrored_artifact(
@@ -482,32 +500,6 @@ fn mirror_downloads(
 			interfrost::utils::get_path_from_artifact(&coordinate)?
 		));
 	}
-
-	Ok(())
-}
-
-fn mirror_library(
-	library: &mut Library,
-	fallback_maven: &str,
-	mirror_artifacts: &crate::MirrorArtifacts,
-) -> crate::utils::Result<()> {
-	if library.downloads.is_some() {
-		return Ok(());
-	}
-
-	crate::utils::insert_mirrored_artifact(
-		&library.name,
-		None,
-		vec![
-			library
-				.url
-				.clone()
-				.unwrap_or_else(|| fallback_maven.to_string()),
-		],
-		false,
-		mirror_artifacts,
-	)?;
-	library.url = Some(crate::utils::format_url("maven/"));
 
 	Ok(())
 }
@@ -860,6 +852,7 @@ mod tests {
 		.unwrap();
 
 		assert!(!loaders.is_empty() && !intermediaries.is_empty());
+		let hashes = crate::utils::LibraryHashes::new();
 
 		crate::utils::fetch_json::<PartialVersionInfo>(
 			&format!(
@@ -881,7 +874,7 @@ mod tests {
 			.step_by(40)
 			.chain(std::iter::once(awkward))
 		{
-			fetch_game_libraries(game, &semaphore, &mirror_artifacts)
+			fetch_game_libraries(game, &semaphore, &hashes, &mirror_artifacts)
 				.await
 				.unwrap_or_else(|err| panic!("{}: {err}", game.version));
 		}
@@ -1047,8 +1040,8 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn a_library_that_names_its_own_files_is_not_mirrored() {
+	#[tokio::test]
+	async fn a_library_that_names_its_own_files_is_not_mirrored() {
 		let mirror_artifacts = crate::MirrorArtifacts::new();
 		let mut library = serde_json::from_str::<Library>(
 			r#"{
@@ -1058,7 +1051,15 @@ mod tests {
 		)
 		.unwrap();
 
-		mirror_library(&mut library, MAVEN_URL, &mirror_artifacts).unwrap();
+		crate::utils::pin_library(
+			&mut library,
+			MAVEN_URL,
+			&crate::utils::LibraryHashes::new(),
+			&Arc::new(Semaphore::new(1)),
+			&mirror_artifacts,
+		)
+		.await
+		.unwrap();
 		assert!(mirror_artifacts.is_empty());
 		assert!(library.url.is_none());
 	}
