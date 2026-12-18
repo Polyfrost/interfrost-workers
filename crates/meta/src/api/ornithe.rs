@@ -246,6 +246,7 @@ pub async fn fetch(
 					.collect(),
 			})
 			.collect(),
+		libraries_pinned: true,
 	};
 
 	upload_files.insert(

@@ -219,25 +219,12 @@ async fn fetch(
 	};
 
 	let mut fetch_versions = versions_to_fetch(&forge_versions, in_manifest);
-	let unpinned = futures::future::join_all(forge_versions.iter().filter(|x| in_manifest(x)).map(
-		|version| {
-			let semaphore = &semaphore;
-			async move {
-				crate::utils::fetch_json::<PartialVersionInfo>(
-					&crate::utils::format_url(&format!(
-						"{mod_loader}/v{format_version}/versions/{}.json",
-						version.loader_version
-					)),
-					semaphore,
-				)
-				.await
-				.is_ok_and(|profile| profile.libraries.iter().any(crate::utils::is_unpinned))
-				.then_some(version)
-			}
-		},
-	))
-	.await;
-	fetch_versions.extend(unpinned.into_iter().flatten());
+	if !existing_manifest
+		.as_ref()
+		.is_some_and(|manifest| manifest.libraries_pinned)
+	{
+		fetch_versions.extend(forge_versions.iter().filter(|x| in_manifest(x)));
+	}
 
 	if !fetch_versions.is_empty() {
 		#[tracing::instrument(skip(raw, hashes, semaphore, upload_files, mirror_artifacts))]
@@ -382,6 +369,7 @@ async fn fetch(
 								maven_url.to_string(),
 							]
 						}
+						_ if lib.natives.is_some() || lib.extract.is_some() => continue,
 						_ => vec!["https://libraries.minecraft.net/".to_string()],
 					};
 					crate::utils::pin_library_from(
@@ -748,6 +736,7 @@ async fn fetch(
 						.collect(),
 				})
 				.collect(),
+			libraries_pinned: true,
 		};
 
 		upload_files.insert(

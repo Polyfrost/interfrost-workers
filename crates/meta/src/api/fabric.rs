@@ -64,44 +64,17 @@ async fn fetch(
 		crate::utils::fetch_json::<FabricVersions>(&format!("{meta_url}/versions"), &semaphore)
 			.await?;
 
-	let unpinned = futures::future::join_all(
-		fabric_manifest
-			.loader
-			.iter()
-			.filter(|x| !skip_versions.contains(&&*x.version))
-			.map(|loader| {
-				let semaphore = &semaphore;
-				async move {
-					crate::utils::fetch_json::<PartialVersionInfo>(
-						&crate::utils::format_url(&format!(
-							"{mod_loader}/v{format_version}/versions/{}.json",
-							loader.version
-						)),
-						semaphore,
-					)
-					.await
-					.is_ok_and(|profile| {
-						profile.libraries.iter().any(|lib| {
-							!lib.name.contains(DUMMY_REPLACE_STRING)
-								&& crate::utils::is_unpinned(lib)
-						})
-					})
-					.then_some(loader)
-				}
-			}),
-	)
-	.await;
-
 	// check our manifest to find new loader versions, intermediary artifacts, and game versions.
 	let (fetch_fabric_versions, fetch_intermediary_versions, has_new_game_versions) =
 		if let Some(existing_manifest) = existing_manifest {
 			let (mut fetch_versions, mut fetch_intermediary_versions) = (Vec::new(), Vec::new());
 
 			for version in &fabric_manifest.loader {
-				if !existing_manifest
-					.game_versions
-					.iter()
-					.any(|x| x.loaders.iter().any(|x| x.id == version.version))
+				if (!existing_manifest.libraries_pinned
+					|| !existing_manifest
+						.game_versions
+						.iter()
+						.any(|x| x.loaders.iter().any(|x| x.id == version.version)))
 					&& !skip_versions.contains(&&*version.version)
 				{
 					fetch_versions.push(version);
@@ -145,16 +118,6 @@ async fn fetch(
 				true,
 			)
 		};
-
-	let mut fetch_fabric_versions = fetch_fabric_versions;
-	for loader in unpinned.into_iter().flatten() {
-		if !fetch_fabric_versions
-			.iter()
-			.any(|x| x.version == loader.version)
-		{
-			fetch_fabric_versions.push(loader);
-		}
-	}
 
 	if !fetch_intermediary_versions.is_empty() {
 		for x in &fetch_intermediary_versions {
@@ -295,6 +258,7 @@ async fn fetch(
 						}
 					}))
 					.collect(),
+				libraries_pinned: true,
 			};
 
 		upload_files.insert(

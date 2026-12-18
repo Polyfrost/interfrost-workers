@@ -217,7 +217,7 @@ pub fn format_url(path: &str) -> String {
 	format!("{}/{}", &*dotenvy::var("BASE_URL").unwrap(), path)
 }
 
-pub type LibraryHashes = DashMap<String, Arc<tokio::sync::OnceCell<(String, u32)>>>;
+pub type LibraryHashes = DashMap<String, Arc<tokio::sync::OnceCell<Option<(String, u32)>>>>;
 
 #[must_use]
 pub fn is_unpinned(library: &Library) -> bool {
@@ -249,33 +249,47 @@ pub async fn pin_library_from(
 		return Ok(());
 	}
 
-	let cell = hashes.entry(library.name.clone()).or_default().clone();
-	let (sha1, size) = cell
-		.get_or_try_init(|| async {
-			let path = get_path_from_artifact(&library.name)?;
-			let mut last_err = None;
+	let pinned = if library.natives.is_some() || library.extract.is_some() {
+		None
+	} else {
+		let cell = hashes.entry(library.name.clone()).or_default().clone();
+		cell.get_or_init(|| async {
+			let path = get_path_from_artifact(&library.name).ok()?;
 			for source in &sources {
 				match download_file(&format!("{source}{path}"), None, semaphore).await {
-					Ok(bytes) => return hash(&library.name, bytes).await,
-					Err(err) => last_err = Some(err),
+					Ok(bytes) => match hash(&library.name, bytes).await {
+						Ok(pinned) => return Some(pinned),
+						Err(err) => {
+							tracing::warn!("leaving {} unpinned: {err:?}", library.name);
+							return None;
+						}
+					},
+					Err(err) => {
+						tracing::warn!("couldn't hash {} from {source}: {err:?}", library.name);
+					}
 				}
 			}
-			Err(last_err.unwrap_or_else(|| {
-				crate::utils::ErrorKind::InvalidInput(format!("no sources for {}", library.name))
-					.into()
-			}))
+			tracing::warn!("leaving {} unpinned, no source served it", library.name);
+			None
 		})
-		.await?
-		.clone();
+		.await
+		.clone()
+	};
 
 	crate::utils::insert_mirrored_artifact(
 		&library.name,
-		Some(sha1.clone()),
+		pinned.as_ref().map(|(sha1, _)| sha1.clone()),
 		sources,
 		false,
 		mirror_artifacts,
 	)?;
-	set_downloads(library, sha1, size)
+	match pinned {
+		Some((sha1, size)) => set_downloads(library, sha1, size),
+		None => {
+			library.url = Some(format_url("maven/"));
+			Ok(())
+		}
+	}
 }
 
 pub async fn pin_uploaded(library: &mut Library, bytes: Bytes) -> crate::utils::Result<()> {
@@ -326,10 +340,10 @@ mod tests {
 		let hashes = LibraryHashes::new();
 		hashes.insert(
 			library.name.clone(),
-			Arc::new(tokio::sync::OnceCell::new_with(Some((
+			Arc::new(tokio::sync::OnceCell::new_with(Some(Some((
 				"abc".to_string(),
 				42,
-			)))),
+			))))),
 		);
 		pin_library_from(
 			&mut library,
