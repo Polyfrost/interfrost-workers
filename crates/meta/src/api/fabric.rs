@@ -64,22 +64,33 @@ async fn fetch(
 		crate::utils::fetch_json::<FabricVersions>(&format!("{meta_url}/versions"), &semaphore)
 			.await?;
 
-	let unpinned = match fabric_manifest.loader.first() {
-		Some(loader) => crate::utils::fetch_json::<PartialVersionInfo>(
-			&crate::utils::format_url(&format!(
-				"{mod_loader}/v{format_version}/versions/{}.json",
-				loader.version
-			)),
-			&semaphore,
-		)
-		.await
-		.is_ok_and(|profile| {
-			profile.libraries.iter().any(|lib| {
-				!lib.name.contains(DUMMY_REPLACE_STRING) && crate::utils::is_unpinned(lib)
-			})
-		}),
-		None => false,
-	};
+	let unpinned = futures::future::join_all(
+		fabric_manifest
+			.loader
+			.iter()
+			.filter(|x| !skip_versions.contains(&&*x.version))
+			.map(|loader| {
+				let semaphore = &semaphore;
+				async move {
+					crate::utils::fetch_json::<PartialVersionInfo>(
+						&crate::utils::format_url(&format!(
+							"{mod_loader}/v{format_version}/versions/{}.json",
+							loader.version
+						)),
+						semaphore,
+					)
+					.await
+					.is_ok_and(|profile| {
+						profile.libraries.iter().any(|lib| {
+							!lib.name.contains(DUMMY_REPLACE_STRING)
+								&& crate::utils::is_unpinned(lib)
+						})
+					})
+					.then_some(loader)
+				}
+			}),
+	)
+	.await;
 
 	// check our manifest to find new loader versions, intermediary artifacts, and game versions.
 	let (fetch_fabric_versions, fetch_intermediary_versions, has_new_game_versions) =
@@ -135,15 +146,15 @@ async fn fetch(
 			)
 		};
 
-	let fetch_fabric_versions = if unpinned {
-		fabric_manifest
-			.loader
+	let mut fetch_fabric_versions = fetch_fabric_versions;
+	for loader in unpinned.into_iter().flatten() {
+		if !fetch_fabric_versions
 			.iter()
-			.filter(|x| !skip_versions.contains(&&*x.version))
-			.collect()
-	} else {
-		fetch_fabric_versions
-	};
+			.any(|x| x.version == loader.version)
+		{
+			fetch_fabric_versions.push(loader);
+		}
+	}
 
 	if !fetch_intermediary_versions.is_empty() {
 		for x in &fetch_intermediary_versions {

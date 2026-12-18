@@ -231,46 +231,70 @@ pub async fn pin_library(
 	semaphore: &Arc<Semaphore>,
 	mirror_artifacts: &crate::MirrorArtifacts,
 ) -> crate::utils::Result<()> {
-	if !is_unpinned(library) {
-		return Ok(());
-	}
-
 	let source = library
 		.url
 		.clone()
 		.unwrap_or_else(|| fallback_maven.to_string());
+	pin_library_from(library, vec![source], hashes, semaphore, mirror_artifacts).await
+}
+
+pub async fn pin_library_from(
+	library: &mut Library,
+	sources: Vec<String>,
+	hashes: &LibraryHashes,
+	semaphore: &Arc<Semaphore>,
+	mirror_artifacts: &crate::MirrorArtifacts,
+) -> crate::utils::Result<()> {
+	if !is_unpinned(library) {
+		return Ok(());
+	}
+
 	let cell = hashes.entry(library.name.clone()).or_default().clone();
 	let (sha1, size) = cell
 		.get_or_try_init(|| async {
 			let path = get_path_from_artifact(&library.name)?;
-			let bytes = download_file(&format!("{source}{path}"), None, semaphore).await?;
-			let size = u32::try_from(bytes.len()).map_err(|_| {
-				crate::utils::ErrorKind::InvalidInput(format!("{} is too large", library.name))
-			})?;
-			crate::utils::Result::Ok((sha1_async(bytes).await?, size))
+			let mut last_err = None;
+			for source in &sources {
+				match download_file(&format!("{source}{path}"), None, semaphore).await {
+					Ok(bytes) => return hash(&library.name, bytes).await,
+					Err(err) => last_err = Some(err),
+				}
+			}
+			Err(last_err.unwrap_or_else(|| {
+				crate::utils::ErrorKind::InvalidInput(format!("no sources for {}", library.name))
+					.into()
+			}))
 		})
 		.await?
 		.clone();
 
-	pin_download(library, sha1, size, source, mirror_artifacts)
-}
-
-fn pin_download(
-	library: &mut Library,
-	sha1: String,
-	size: u32,
-	source: String,
-	mirror_artifacts: &crate::MirrorArtifacts,
-) -> crate::utils::Result<()> {
-	let path = get_path_from_artifact(&library.name)?;
 	crate::utils::insert_mirrored_artifact(
 		&library.name,
 		Some(sha1.clone()),
-		vec![source],
+		sources,
 		false,
 		mirror_artifacts,
 	)?;
+	set_downloads(library, sha1, size)
+}
 
+pub async fn pin_uploaded(library: &mut Library, bytes: Bytes) -> crate::utils::Result<()> {
+	if !is_unpinned(library) {
+		return Ok(());
+	}
+
+	let (sha1, size) = hash(&library.name, bytes).await?;
+	set_downloads(library, sha1, size)
+}
+
+async fn hash(name: &str, bytes: Bytes) -> crate::utils::Result<(String, u32)> {
+	let size = u32::try_from(bytes.len())
+		.map_err(|_| crate::utils::ErrorKind::InvalidInput(format!("{name} is too large")))?;
+	Ok((sha1_async(bytes).await?, size))
+}
+
+fn set_downloads(library: &mut Library, sha1: String, size: u32) -> crate::utils::Result<()> {
+	let path = get_path_from_artifact(&library.name)?;
 	library.url = Some(format_url("maven/"));
 	library.downloads = Some(LibraryDownloads {
 		artifact: Some(LibraryDownload {
@@ -289,8 +313,8 @@ fn pin_download(
 mod tests {
 	use super::*;
 
-	#[test]
-	fn a_pinned_library_points_at_our_maven_with_its_hash() {
+	#[tokio::test]
+	async fn a_pinned_library_points_at_our_maven_with_its_hash() {
 		unsafe { std::env::set_var("BASE_URL", "https://meta.example") };
 		let mirror_artifacts = crate::MirrorArtifacts::new();
 		let mut library = serde_json::from_str::<Library>(
@@ -299,13 +323,25 @@ mod tests {
 		.unwrap();
 		assert!(is_unpinned(&library));
 
-		pin_download(
+		let hashes = LibraryHashes::new();
+		hashes.insert(
+			library.name.clone(),
+			Arc::new(tokio::sync::OnceCell::new_with(Some((
+				"abc".to_string(),
+				42,
+			)))),
+		);
+		pin_library_from(
 			&mut library,
-			"abc".to_string(),
-			42,
-			"https://maven.fabricmc.net/".to_string(),
+			vec![
+				"https://maven.fabricmc.net/".to_string(),
+				"https://maven.creeperhost.net/".to_string(),
+			],
+			&hashes,
+			&Arc::new(Semaphore::new(1)),
 			&mirror_artifacts,
 		)
+		.await
 		.unwrap();
 
 		assert!(!is_unpinned(&library));
@@ -326,5 +362,23 @@ mod tests {
 			path: "https://maven.fabricmc.net/".to_string(),
 			entire_url: false,
 		}));
+		assert_eq!(mirror.mirrors.len(), 2);
+	}
+
+	#[tokio::test]
+	async fn an_uploaded_library_is_pinned_to_its_bytes() {
+		unsafe { std::env::set_var("BASE_URL", "https://meta.example") };
+		let mut library = serde_json::from_str::<Library>(
+			r#"{ "name": "net.minecraftforge:forge:1.8.9-11.15.1.2318-1.8.9" }"#,
+		)
+		.unwrap();
+
+		pin_uploaded(&mut library, Bytes::from_static(b"forge"))
+			.await
+			.unwrap();
+
+		let artifact = library.downloads.unwrap().artifact.unwrap();
+		assert_eq!(artifact.sha1, "52b7362eed5e398bad39dafb5ad68515e6547a3a");
+		assert_eq!(artifact.size, 5);
 	}
 }
