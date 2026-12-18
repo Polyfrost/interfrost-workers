@@ -64,10 +64,9 @@ pub async fn fetch(
 		}
 	};
 	let libraries_changed = template_libraries_changed(&game_libraries, &semaphore).await?
-		|| game_libraries
-			.values()
-			.flatten()
-			.any(crate::utils::is_unpinned);
+		|| !existing_manifest
+			.as_ref()
+			.is_some_and(|manifest| manifest.libraries_pinned);
 	let hashes = crate::utils::LibraryHashes::new();
 
 	let natives_changed = add_windows_arm64(&mut game_libraries);
@@ -85,9 +84,7 @@ pub async fn fetch(
 		)
 		.await
 		.is_ok_and(|profile| {
-			profile.libraries.iter().any(|library| {
-				!library.name.starts_with(INTERMEDIARY_GROUP) && crate::utils::is_unpinned(library)
-			}) || !starts_on_first_thread(&profile, &Os::OsxArm64)
+			!starts_on_first_thread(&profile, &Os::OsxArm64)
 				|| disables_base64_intrinsics(profile.arguments.as_ref())
 					!= disables_base64_intrinsics(Some(&retarget_arguments(
 						None,
