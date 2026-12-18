@@ -219,14 +219,25 @@ async fn fetch(
 	};
 
 	let mut fetch_versions = versions_to_fetch(&forge_versions, in_manifest);
-	if !existing_manifest
+	let was_pinned = existing_manifest
 		.as_ref()
-		.is_some_and(|manifest| manifest.libraries_pinned)
-	{
-		fetch_versions.extend(forge_versions.iter().filter(|x| in_manifest(x)));
-	}
+		.is_none_or(|manifest| manifest.libraries_pinned);
+	let unpinned = if was_pinned {
+		Vec::new()
+	} else {
+		find_unpinned(
+			&forge_versions,
+			in_manifest,
+			mod_loader,
+			format_version,
+			&semaphore,
+		)
+		.await
+	};
+	let repins = &unpinned[..unpinned.len().min(REPINS_PER_RUN)];
+	fetch_versions.extend(repins);
 
-	if !fetch_versions.is_empty() {
+	if !fetch_versions.is_empty() || !was_pinned {
 		#[tracing::instrument(skip(raw, hashes, semaphore, upload_files, mirror_artifacts))]
 		async fn read_forge_installer(
 			raw: Bytes,
@@ -736,7 +747,8 @@ async fn fetch(
 						.collect(),
 				})
 				.collect(),
-			libraries_pinned: true,
+			libraries_pinned: unpinned.len() <= REPINS_PER_RUN
+				&& repins.iter().all(|x| fetched.contains(&*x.raw)),
 		};
 
 		upload_files.insert(
@@ -760,6 +772,46 @@ async fn fetch(
 }
 
 const BLACKLIST_AFTER: usize = 5;
+/// Rebuilding a profile re-downloads its installer and keeps the extracted files in memory until
+/// the upload, so published profiles are repinned a few at a time.
+const REPINS_PER_RUN: usize = 10;
+
+/// Oldest published versions whose profile still waits for pinning, stopping once there are more
+/// than this run will rebuild.
+async fn find_unpinned<'a>(
+	versions: &'a [ForgeVersion],
+	in_manifest: impl Fn(&ForgeVersion) -> bool,
+	mod_loader: &str,
+	format_version: usize,
+	semaphore: &Arc<Semaphore>,
+) -> Vec<&'a ForgeVersion> {
+	let mut unpinned = Vec::new();
+	let published = versions
+		.iter()
+		.filter(|x| in_manifest(x))
+		.collect::<Vec<_>>();
+	for chunk in published.chunks(50) {
+		let checked = futures::future::join_all(chunk.iter().map(|&version| async move {
+			crate::utils::fetch_json::<PartialVersionInfo>(
+				&crate::utils::format_url(&format!(
+					"{mod_loader}/v{format_version}/versions/{}.json",
+					version.loader_version
+				)),
+				semaphore,
+			)
+			.await
+			.is_ok_and(|profile| profile.libraries.iter().any(crate::utils::awaits_pinning))
+			.then_some(version)
+		}))
+		.await;
+		unpinned.extend(checked.into_iter().flatten());
+		if unpinned.len() > REPINS_PER_RUN {
+			break;
+		}
+	}
+
+	unpinned
+}
 
 fn versions_to_fetch(
 	versions: &[ForgeVersion],
