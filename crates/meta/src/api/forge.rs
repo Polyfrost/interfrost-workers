@@ -218,15 +218,34 @@ async fn fetch(
 		})
 	};
 
-	let fetch_versions = versions_to_fetch(&forge_versions, in_manifest);
+	let mut fetch_versions = versions_to_fetch(&forge_versions, in_manifest);
+	let was_pinned = existing_manifest
+		.as_ref()
+		.is_none_or(|manifest| manifest.libraries_pinned);
+	let unpinned = if was_pinned {
+		Vec::new()
+	} else {
+		find_unpinned(
+			&forge_versions,
+			in_manifest,
+			mod_loader,
+			format_version,
+			&semaphore,
+		)
+		.await
+	};
+	let repins = &unpinned[..unpinned.len().min(REPINS_PER_RUN)];
+	fetch_versions.extend(repins);
 
-	if !fetch_versions.is_empty() {
-		#[tracing::instrument(skip(raw, upload_files, mirror_artifacts))]
+	if !fetch_versions.is_empty() || !was_pinned {
+		#[tracing::instrument(skip(raw, hashes, semaphore, upload_files, mirror_artifacts))]
 		async fn read_forge_installer(
 			raw: Bytes,
 			loader: &ForgeVersion,
 			maven_url: &str,
 			mod_loader: &str,
+			hashes: &crate::utils::LibraryHashes,
+			semaphore: &Arc<Semaphore>,
 			upload_files: &crate::UploadFiles,
 			mirror_artifacts: &crate::MirrorArtifacts,
 		) -> crate::utils::Result<PartialVersionInfo> {
@@ -319,14 +338,16 @@ async fn fetch(
 							))
 						})?;
 
-				let forge_library = read_file(&mut zip, &install_profile.install.file_path)
-					.await?
-					.ok_or_else(|| {
-						crate::utils::ErrorKind::InvalidInput(format!(
-							"No forge library present for loader {}",
-							loader.installer_url
-						))
-					})?;
+				let forge_library = Bytes::from(
+					read_file(&mut zip, &install_profile.install.file_path)
+						.await?
+						.ok_or_else(|| {
+							crate::utils::ErrorKind::InvalidInput(format!(
+								"No forge library present for loader {}",
+								loader.installer_url
+							))
+						})?,
+				);
 
 				upload_files.insert(
 					format!(
@@ -334,10 +355,43 @@ async fn fetch(
 						get_path_from_artifact(&install_profile.install.path)?
 					),
 					crate::utils::UploadFile {
-						file: Bytes::from(forge_library),
+						file: forge_library.clone(),
 						content_type: None,
 					},
 				);
+
+				let mut libraries = install_profile.version_info.libraries;
+				for lib in &mut libraries {
+					if lib.name == install_profile.install.path {
+						crate::utils::pin_uploaded(lib, forge_library.clone()).await?;
+						continue;
+					}
+
+					// any non-forge libraries extracted are mirrored from other mavens,
+					// unless the url doesn't exist or it is available on mojang's servers
+					let sources = match lib.url.clone() {
+						Some(url)
+							if !url.is_empty()
+								&& !url.contains("https://libraries.minecraft.net/") =>
+						{
+							vec![
+								url,
+								"https://maven.creeperhost.net/".to_string(),
+								maven_url.to_string(),
+							]
+						}
+						_ if lib.natives.is_some() || lib.extract.is_some() => continue,
+						_ => vec!["https://libraries.minecraft.net/".to_string()],
+					};
+					crate::utils::pin_library_from(
+						lib,
+						sources,
+						hashes,
+						semaphore,
+						mirror_artifacts,
+					)
+					.await?;
+				}
 
 				Ok(PartialVersionInfo {
 					id: install_profile.version_info.id,
@@ -359,38 +413,7 @@ async fn fetch(
 						.cloned()
 						.collect()
 					}),
-					libraries: install_profile
-						.version_info
-						.libraries
-						.into_iter()
-						.map(|mut lib| {
-							// any non-forge libraries extracted are mirrored from other mavens,
-							// unlesss the url doesn't exist or it is available on mojang's servers
-							if let Some(ref url) = lib.url {
-								if lib.name == install_profile.install.path {
-									lib.url = Some(crate::utils::format_url("maven/"));
-								} else if !url.is_empty()
-									&& !url.contains("https://libraries.minecraft.net/")
-								{
-									crate::utils::insert_mirrored_artifact(
-										&lib.name,
-										None,
-										vec![
-											url.clone(),
-											"https://maven.creeperhost.net/".to_string(),
-											maven_url.to_string(),
-										],
-										false,
-										mirror_artifacts,
-									)?;
-
-									lib.url = Some(crate::utils::format_url("maven/"));
-								}
-							}
-
-							Ok(lib)
-						})
-						.collect::<crate::utils::Result<Vec<_>>>()?,
+					libraries,
 					type_: install_profile.version_info.type_,
 					data: None,
 					processors: None,
@@ -414,6 +437,8 @@ async fn fetch(
 					mut zip: ZipFileReader,
 					mut lib: interfrost::api::minecraft::Library,
 					maven_url: &str,
+					hashes: &crate::utils::LibraryHashes,
+					semaphore: &Arc<Semaphore>,
 					upload_files: &crate::UploadFiles,
 					mirror_artifacts: &crate::MirrorArtifacts,
 				) -> crate::utils::Result<interfrost::api::minecraft::Library> {
@@ -436,40 +461,39 @@ async fn fetch(
 
 							return Ok(lib);
 						}
-					} else if let Some(url) = &lib.url {
-						if !url.is_empty() {
-							crate::utils::insert_mirrored_artifact(
-								&lib.name,
-								None,
-								vec![
-									url.clone(),
-									"https://libraries.minecraft.net/".to_string(),
-									"https://maven.creeperhost.net/".to_string(),
-									maven_url.to_string(),
-								],
-								false,
-								mirror_artifacts,
-							)?;
+					} else if let Some(url) = lib.url.clone().filter(|url| !url.is_empty()) {
+						crate::utils::pin_library_from(
+							&mut lib,
+							vec![
+								url,
+								"https://libraries.minecraft.net/".to_string(),
+								"https://maven.creeperhost.net/".to_string(),
+								maven_url.to_string(),
+							],
+							hashes,
+							semaphore,
+							mirror_artifacts,
+						)
+						.await?;
 
-							lib.url = Some(crate::utils::format_url("maven/"));
-
-							return Ok(lib);
-						}
+						return Ok(lib);
 					}
 
 					// other libraries are generally available in the `maven/` directory
 					// of the forge installer. if they don't exist yet, they are generated by a processor.
 					let extract_path = format!("maven/{artifact_path}");
 					if let Some(file) = read_file(&mut zip, &extract_path).await? {
+						let file = Bytes::from(file);
 						upload_files.insert(
 							extract_path,
 							crate::utils::UploadFile {
-								file: Bytes::from(file),
+								file: file.clone(),
 								content_type: None,
 							},
 						);
 
 						lib.url = Some(crate::utils::format_url("maven/"));
+						crate::utils::pin_uploaded(&mut lib, file).await?;
 					} else {
 						lib.downloadable = false;
 					}
@@ -511,6 +535,8 @@ async fn fetch(
 							zip.clone(),
 							lib,
 							maven_url,
+							hashes,
+							semaphore,
 							upload_files,
 							mirror_artifacts,
 						)
@@ -542,13 +568,14 @@ async fn fetch(
 						mod_loader: &str,
 						version: &ForgeVersion,
 					) -> crate::utils::Result<String> {
-						let extract_file = read_file(zip, &value[1..value.len()])
-							.await?
-							.ok_or_else(|| {
-								crate::utils::ErrorKind::InvalidInput(format!(
-									"Unable reading data key {key} at path {value}",
-								))
-							})?;
+						let extract_file =
+							Bytes::from(read_file(zip, &value[1..value.len()]).await?.ok_or_else(
+								|| {
+									crate::utils::ErrorKind::InvalidInput(format!(
+										"Unable reading data key {key} at path {value}",
+									))
+								},
+							)?);
 
 						let file_name = value.split('/').next_back().ok_or_else(|| {
 							crate::utils::ErrorKind::InvalidInput(format!(
@@ -576,12 +603,12 @@ async fn fetch(
 						upload_files.insert(
 							format!("maven/{}", get_path_from_artifact(&path)?),
 							crate::utils::UploadFile {
-								file: Bytes::from(extract_file),
+								file: extract_file.clone(),
 								content_type: None,
 							},
 						);
 
-						libs.push(interfrost::api::minecraft::Library {
+						let mut lib = interfrost::api::minecraft::Library {
 							downloads: None,
 							extract: None,
 							name: path.clone(),
@@ -591,7 +618,9 @@ async fn fetch(
 							checksums: None,
 							include_in_classpath: false,
 							downloadable: true,
-						});
+						};
+						crate::utils::pin_uploaded(&mut lib, extract_file).await?;
+						libs.push(lib);
 
 						Ok(format!("[{path}]"))
 					}
@@ -645,6 +674,7 @@ async fn fetch(
 		}
 
 		let semaphore = &semaphore;
+		let hashes = &crate::utils::LibraryHashes::new();
 		let results = futures::future::join_all(fetch_versions.iter().map(|&loader| async move {
 			let raw = crate::utils::download_file(&loader.installer_url, None, semaphore).await?;
 
@@ -653,6 +683,8 @@ async fn fetch(
 				loader,
 				maven_url,
 				mod_loader,
+				hashes,
+				semaphore,
 				upload_files,
 				mirror_artifacts,
 			)
@@ -715,6 +747,8 @@ async fn fetch(
 						.collect(),
 				})
 				.collect(),
+			libraries_pinned: unpinned.len() <= REPINS_PER_RUN
+				&& repins.iter().all(|x| fetched.contains(&*x.raw)),
 		};
 
 		upload_files.insert(
@@ -738,6 +772,46 @@ async fn fetch(
 }
 
 const BLACKLIST_AFTER: usize = 5;
+/// Rebuilding a profile re-downloads its installer and keeps the extracted files in memory until
+/// the upload, so published profiles are repinned a few at a time.
+const REPINS_PER_RUN: usize = 10;
+
+/// Oldest published versions whose profile still waits for pinning, stopping once there are more
+/// than this run will rebuild.
+async fn find_unpinned<'a>(
+	versions: &'a [ForgeVersion],
+	in_manifest: impl Fn(&ForgeVersion) -> bool,
+	mod_loader: &str,
+	format_version: usize,
+	semaphore: &Arc<Semaphore>,
+) -> Vec<&'a ForgeVersion> {
+	let mut unpinned = Vec::new();
+	let published = versions
+		.iter()
+		.filter(|x| in_manifest(x))
+		.collect::<Vec<_>>();
+	for chunk in published.chunks(50) {
+		let checked = futures::future::join_all(chunk.iter().map(|&version| async move {
+			crate::utils::fetch_json::<PartialVersionInfo>(
+				&crate::utils::format_url(&format!(
+					"{mod_loader}/v{format_version}/versions/{}.json",
+					version.loader_version
+				)),
+				semaphore,
+			)
+			.await
+			.is_ok_and(|profile| profile.libraries.iter().any(crate::utils::awaits_pinning))
+			.then_some(version)
+		}))
+		.await;
+		unpinned.extend(checked.into_iter().flatten());
+		if unpinned.len() > REPINS_PER_RUN {
+			break;
+		}
+	}
+
+	unpinned
+}
 
 fn versions_to_fetch(
 	versions: &[ForgeVersion],

@@ -70,10 +70,11 @@ async fn fetch(
 			let (mut fetch_versions, mut fetch_intermediary_versions) = (Vec::new(), Vec::new());
 
 			for version in &fabric_manifest.loader {
-				if !existing_manifest
-					.game_versions
-					.iter()
-					.any(|x| x.loaders.iter().any(|x| x.id == version.version))
+				if (!existing_manifest.libraries_pinned
+					|| !existing_manifest
+						.game_versions
+						.iter()
+						.any(|x| x.loaders.iter().any(|x| x.id == version.version)))
 					&& !skip_versions.contains(&&*version.version)
 				{
 					fetch_versions.push(version);
@@ -150,45 +151,51 @@ async fn fetch(
 		.map(|x| serde_json::from_slice(&x))
 		.collect::<Result<Vec<PartialVersionInfo>, serde_json::Error>>()?;
 
-		let patched_version_manifests = fabric_version_manifests
-			.into_iter()
-			.map(|mut version_info| {
-				for lib in &mut version_info.libraries {
-					let new_name = lib.name.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
+		let hashes = crate::utils::LibraryHashes::new();
+		let patched_version_manifests =
+			futures::future::try_join_all(fabric_version_manifests.into_iter().map(
+				|mut version_info| {
+					let (semaphore, hashes) = (&semaphore, &hashes);
+					async move {
+						for lib in &mut version_info.libraries {
+							let new_name =
+								lib.name.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
 
-					// `net.minecraft.launchwrapper:1.12` isn't present on fabric's maven server.
-					// we hard code this to fetch it from mojang's servers
-					if &*lib.name == "net.minecraft:launchwrapper:1.12" {
-						lib.url = Some("https://libraries.minecraft.net/".to_string());
+							// `net.minecraft.launchwrapper:1.12` isn't present on fabric's maven server.
+							// we hard code this to fetch it from mojang's servers
+							if &*lib.name == "net.minecraft:launchwrapper:1.12" {
+								lib.url = Some("https://libraries.minecraft.net/".to_string());
+							}
+
+							// if a library isn't an intermediary, we can add it to `mirror_artifacts`
+							// to mirror on the s3 server, for redundancy
+							if lib.name == new_name {
+								crate::utils::pin_library(
+									lib,
+									maven_url,
+									hashes,
+									semaphore,
+									mirror_artifacts,
+								)
+								.await?;
+							} else {
+								lib.name = new_name;
+								lib.url = Some(crate::utils::format_url("maven/"));
+							}
+						}
+
+						version_info.id = version_info
+							.id
+							.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
+						version_info.inherits_from = version_info
+							.inherits_from
+							.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
+
+						crate::utils::Result::Ok(version_info)
 					}
-
-					// if a library isn't an intermediary, we can add it to `mirror_artifacts`
-					// to mirror on the s3 server, for redundancy
-					if lib.name == new_name {
-						crate::utils::insert_mirrored_artifact(
-							&new_name,
-							None,
-							vec![lib.url.clone().unwrap_or_else(|| maven_url.to_string())],
-							false,
-							mirror_artifacts,
-						)?;
-					} else {
-						lib.name = new_name;
-					}
-
-					lib.url = Some(crate::utils::format_url("maven/"));
-				}
-
-				version_info.id = version_info
-					.id
-					.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
-				version_info.inherits_from = version_info
-					.inherits_from
-					.replace(DUMMY_GAME_VERSION, DUMMY_REPLACE_STRING);
-
-				Ok(version_info)
-			})
-			.collect::<crate::utils::Result<Vec<_>>>()?;
+				},
+			))
+			.await?;
 		let serialized_version_manifests = patched_version_manifests
 			.iter()
 			.map(|x| serde_json::to_vec(x).map(Bytes::from))
@@ -251,6 +258,7 @@ async fn fetch(
 						}
 					}))
 					.collect(),
+				libraries_pinned: true,
 			};
 
 		upload_files.insert(
