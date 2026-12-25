@@ -7,7 +7,7 @@
 - Ornithe profiles pass `-XstartOnFirstThread` on macOS.
 - Ornithe profiles use the latest Legacy Fabric LWJGL 2 build instead of the one Ornithe pins; a newer release regenerates every profile.
 - Bump `CURRENT_ORNITHE_FORMAT_VERSION` to `1` so every Ornithe profile is regenerated with the new field.
-- Fabric, Quilt, Ornithe, Forge and NeoForge loader libraries now carry `downloads.artifact` with sha1 and size, so launchers can catch a damaged jar. Each loader manifest carries a `librariesPinned` marker; when it is missing every Fabric, Quilt and Ornithe profile is regenerated once, and Forge and NeoForge profiles are rebuilt 10 per run, the latest of every game version first, until none is left. A library no source serves keeps its own url and is not mirrored.
+- Fabric, Quilt, Ornithe, Forge and NeoForge loader libraries now carry `downloads.artifact` with sha1 and size, so launchers can catch a damaged jar. Each loader manifest carries a `librariesPinned` marker; when it is missing every Fabric, Quilt and Ornithe profile is regenerated once, and Forge and NeoForge profiles are rebuilt 10 per run, first one profile for every library missing from the maven, then oldest first, until none is left. A library no source serves keeps its own url and is not mirrored.
 
 ## `1.3.1`
 

@@ -311,6 +311,22 @@ pub fn awaits_pinning(library: &Library) -> bool {
 		&& library.url.as_deref() == Some(&*format_url("maven/"))
 }
 
+/// Only a 404 counts as missing, so an outage doesn't mark every library.
+pub async fn is_missing_from_maven(name: &str, semaphore: &Arc<Semaphore>) -> bool {
+	let Ok(path) = get_path_from_artifact(name) else {
+		return false;
+	};
+	let Ok(_permit) = semaphore.acquire().await else {
+		return false;
+	};
+
+	REQWEST_CLIENT
+		.head(format_url(&format!("maven/{path}")))
+		.send()
+		.await
+		.is_ok_and(|x| x.status() == reqwest::StatusCode::NOT_FOUND)
+}
+
 pub async fn pin_uploaded(library: &mut Library, bytes: Bytes) -> crate::utils::Result<()> {
 	if !is_unpinned(library) {
 		return Ok(());
