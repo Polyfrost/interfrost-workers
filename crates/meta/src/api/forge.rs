@@ -776,8 +776,8 @@ const BLACKLIST_AFTER: usize = 5;
 /// the upload, so published profiles are repinned a few at a time.
 const REPINS_PER_RUN: usize = 10;
 
-/// Oldest published versions whose profile still waits for pinning, stopping once there are more
-/// than this run will rebuild.
+/// Published versions whose profile still waits for pinning, the latest of every game version
+/// first, stopping once there are more than this run will rebuild.
 async fn find_unpinned<'a>(
 	versions: &'a [ForgeVersion],
 	in_manifest: impl Fn(&ForgeVersion) -> bool,
@@ -786,10 +786,7 @@ async fn find_unpinned<'a>(
 	semaphore: &Arc<Semaphore>,
 ) -> Vec<&'a ForgeVersion> {
 	let mut unpinned = Vec::new();
-	let published = versions
-		.iter()
-		.filter(|x| in_manifest(x))
-		.collect::<Vec<_>>();
+	let published = latest_first(versions.iter().filter(|x| in_manifest(x)).collect());
 	for chunk in published.chunks(50) {
 		let checked = futures::future::join_all(chunk.iter().map(|&version| async move {
 			crate::utils::fetch_json::<PartialVersionInfo>(
@@ -811,6 +808,20 @@ async fn find_unpinned<'a>(
 	}
 
 	unpinned
+}
+
+fn latest_first(versions: Vec<&ForgeVersion>) -> Vec<&ForgeVersion> {
+	let mut newer = HashMap::<&str, usize>::new();
+	let mut ranked = Vec::with_capacity(versions.len());
+	for version in versions.into_iter().rev() {
+		let rank = newer.entry(&version.game_version).or_default();
+		ranked.push((*rank, version));
+		*rank += 1;
+	}
+	ranked.reverse();
+	ranked.sort_by_key(|&(rank, _)| rank);
+
+	ranked.into_iter().map(|(_, version)| version).collect()
 }
 
 fn versions_to_fetch(
@@ -847,4 +858,38 @@ struct ForgeVersion {
 	pub loader_version: String,
 	pub game_version: String,
 	pub installer_url: String,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_latest_loader_of_every_game_version_comes_first() {
+		let versions = [
+			("1.6.4", "9.11.0"),
+			("1.6.4", "9.11.1"),
+			("1.7.10", "10.13.0"),
+			("1.7.10", "10.13.2"),
+			("1.7.10", "10.13.4"),
+			("1.8.9", "11.15.1"),
+		]
+		.map(|(game_version, loader_version)| ForgeVersion {
+			format_version: 1,
+			raw: format!("{game_version}-{loader_version}"),
+			loader_version: loader_version.to_string(),
+			game_version: game_version.to_string(),
+			installer_url: String::new(),
+		});
+
+		let order = latest_first(versions.iter().collect())
+			.into_iter()
+			.map(|x| &*x.loader_version)
+			.collect::<Vec<_>>();
+
+		assert_eq!(
+			order,
+			["9.11.1", "10.13.4", "11.15.1", "9.11.0", "10.13.2", "10.13.0"]
+		);
+	}
 }
