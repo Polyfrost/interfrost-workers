@@ -81,8 +81,13 @@ async fn main() -> utils::Result<()> {
 		api::forge::fetch_forge(semaphore.clone(), &upload_files, &mirror_artifacts)
 	);
 
-	tracing::info!("uploading metadata files to bucket");
-	upload_all(&upload_files, &semaphore).await?;
+	// published loader profiles aren't checked for missing jars again, so every jar has to be up
+	// before them. Minecraft needs none of the jars, so a dead mirror doesn't hold it back.
+	let is_minecraft = |path: &str| path.starts_with("minecraft/");
+	let is_jar = |path: &str| path.starts_with("maven/");
+
+	tracing::info!("uploading minecraft metadata and extracted artifacts to bucket");
+	upload_all(&upload_files, |x| is_minecraft(x) || is_jar(x), &semaphore).await?;
 
 	tracing::info!("uploading mirrored artifacts to bucket");
 	futures::future::try_join_all(mirror_artifacts.iter().map(|x| {
@@ -105,7 +110,15 @@ async fn main() -> utils::Result<()> {
 	}))
 	.await?;
 
-	upload_all(&final_upload_files, &semaphore).await?;
+	tracing::info!("uploading loader metadata to bucket");
+	upload_all(
+		&upload_files,
+		|x| !is_minecraft(x) && !is_jar(x),
+		&semaphore,
+	)
+	.await?;
+
+	upload_all(&final_upload_files, |_| true, &semaphore).await?;
 
 	tracing::info!("clearing cloudflare cache on updated artifacts");
 	if dotenvy::var("CLOUDFLARE_INTEGRATION")
@@ -188,8 +201,12 @@ async fn main() -> utils::Result<()> {
 	Ok(())
 }
 
-async fn upload_all(files: &UploadFiles, semaphore: &Arc<Semaphore>) -> utils::Result<()> {
-	futures::future::try_join_all(files.iter().map(|x| {
+async fn upload_all(
+	files: &UploadFiles,
+	filter: impl Fn(&str) -> bool,
+	semaphore: &Arc<Semaphore>,
+) -> utils::Result<()> {
+	futures::future::try_join_all(files.iter().filter(|x| filter(x.key())).map(|x| {
 		utils::upload_file_to_bucket(
 			x.key().clone(),
 			x.value().file.clone(),
