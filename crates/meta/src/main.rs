@@ -179,14 +179,15 @@ async fn main() -> utils::Result<()> {
 	Ok(())
 }
 
-/// Uploads every jar before the metadata, since published profiles aren't checked for missing jars
-/// again.
+/// Uploads jars, then profiles, then the manifest and other indexes. Later runs trust an index over
+/// the profiles it lists, and a profile over the jars it lists, so neither may go up first.
 async fn publish(
 	upload_files: &UploadFiles,
 	mirror_artifacts: &MirrorArtifacts,
 	semaphore: &Arc<Semaphore>,
 ) -> utils::Result<()> {
 	let is_jar = |path: &str| path.starts_with("maven/");
+	let is_profile = |path: &str| !is_jar(path) && path.contains("/versions/");
 	upload_all(upload_files, is_jar, semaphore).await?;
 
 	futures::future::try_join_all(mirror_artifacts.iter().map(|x| {
@@ -209,7 +210,8 @@ async fn publish(
 	}))
 	.await?;
 
-	upload_all(upload_files, |x| !is_jar(x), semaphore).await
+	upload_all(upload_files, is_profile, semaphore).await?;
+	upload_all(upload_files, |x| !is_jar(x) && !is_profile(x), semaphore).await
 }
 
 async fn upload_all(
@@ -236,7 +238,7 @@ mod tests {
 	use std::sync::Mutex;
 
 	#[tokio::test]
-	async fn a_profile_is_only_published_after_its_jars() {
+	async fn jars_then_profiles_then_indexes_are_published() {
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let url = format!("http://{}", listener.local_addr().unwrap());
 		for (key, value) in [
@@ -263,16 +265,26 @@ mod tests {
 				}
 				let request = String::from_utf8(request).unwrap();
 				let path = request.split(' ').nth(1).unwrap().to_string();
+				let status = if path.contains("broken") {
+					"403 Forbidden"
+				} else {
+					"200 OK"
+				};
 				seen.lock().unwrap().push(path);
 				stream
-					.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+					.write_all(
+						format!(
+							"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+						)
+						.as_bytes(),
+					)
 					.unwrap();
 			}
 		});
 
 		let semaphore = Arc::new(Semaphore::new(1));
 		let upload_files = UploadFiles::new();
-		for path in ["forge/v0/versions/1.json", "maven/a.jar"] {
+		let insert = |path: &str| {
 			upload_files.insert(
 				path.to_string(),
 				utils::UploadFile {
@@ -280,7 +292,10 @@ mod tests {
 					content_type: None,
 				},
 			);
-		}
+		};
+		insert("forge/v0/manifest.json");
+		insert("forge/v0/versions/1.json");
+		insert("maven/a.jar");
 		let dead = MirrorArtifacts::new();
 		utils::insert_mirrored_artifact(
 			"a:b:1",
@@ -300,7 +315,22 @@ mod tests {
 			.unwrap();
 		assert_eq!(
 			*uploads.lock().unwrap(),
-			["/test/maven/a.jar", "/test/forge/v0/versions/1.json"]
+			[
+				"/test/maven/a.jar",
+				"/test/forge/v0/versions/1.json",
+				"/test/forge/v0/manifest.json"
+			]
 		);
+
+		uploads.lock().unwrap().clear();
+		insert("forge/v0/versions/broken.json");
+		assert!(
+			publish(&upload_files, &MirrorArtifacts::new(), &semaphore)
+				.await
+				.is_err()
+		);
+		let uploads = uploads.lock().unwrap();
+		assert!(uploads.iter().any(|x| x.contains("broken")));
+		assert!(!uploads.iter().any(|x| x.contains("manifest")));
 	}
 }
