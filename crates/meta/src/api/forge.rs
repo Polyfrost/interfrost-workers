@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 use interfrost::api::modded::PartialVersionInfo;
 use interfrost::utils::get_path_from_artifact;
 use itertools::Itertools;
+use std::collections::HashSet;
 
 /// # I HATE FORGE I HATE FORGE
 #[tracing::instrument(skip(semaphore, upload_files, mirror_artifacts))]
@@ -360,10 +361,11 @@ async fn fetch(
 					},
 				);
 
-				let mut libraries = install_profile.version_info.libraries;
-				for lib in &mut libraries {
+				let mut libraries = Vec::new();
+				for mut lib in install_profile.version_info.libraries {
 					if lib.name == install_profile.install.path {
-						crate::utils::pin_uploaded(lib, forge_library.clone()).await?;
+						crate::utils::pin_uploaded(&mut lib, forge_library.clone()).await?;
+						libraries.push(lib);
 						continue;
 					}
 
@@ -380,17 +382,24 @@ async fn fetch(
 								maven_url.to_string(),
 							]
 						}
+						// copied from vanilla without the classifiers; keeping it would make
+						// `merge_partial_version` drop vanilla's working entry
 						_ if lib.natives.is_some() || lib.extract.is_some() => continue,
-						_ => vec!["https://libraries.minecraft.net/".to_string()],
+						_ => vec![
+							"https://libraries.minecraft.net/".to_string(),
+							"https://maven.creeperhost.net/".to_string(),
+							maven_url.to_string(),
+						],
 					};
 					crate::utils::pin_library_from(
-						lib,
+						&mut lib,
 						sources,
 						hashes,
 						semaphore,
 						mirror_artifacts,
 					)
 					.await?;
+					libraries.push(lib);
 				}
 
 				Ok(PartialVersionInfo {
@@ -693,7 +702,7 @@ async fn fetch(
 		.await;
 
 		let mut failed = Vec::new();
-		let mut fetched = std::collections::HashSet::new();
+		let mut fetched = HashSet::new();
 		for (loader, result) in fetch_versions.iter().zip(results) {
 			let version_info = match result {
 				Ok(version_info) => version_info,
@@ -776,8 +785,9 @@ const BLACKLIST_AFTER: usize = 5;
 /// the upload, so published profiles are repinned a few at a time.
 const REPINS_PER_RUN: usize = 10;
 
-/// Oldest published versions whose profile still waits for pinning, stopping once there are more
-/// than this run will rebuild.
+/// Published versions whose profile still waits for pinning. Rebuilding a profile also mirrors its
+/// libraries, so one version for every jar missing from our maven comes first, then the versions with
+/// broken natives, then the oldest.
 async fn find_unpinned<'a>(
 	versions: &'a [ForgeVersion],
 	in_manifest: impl Fn(&ForgeVersion) -> bool,
@@ -785,32 +795,70 @@ async fn find_unpinned<'a>(
 	format_version: usize,
 	semaphore: &Arc<Semaphore>,
 ) -> Vec<&'a ForgeVersion> {
-	let mut unpinned = Vec::new();
-	let published = versions
-		.iter()
-		.filter(|x| in_manifest(x))
-		.collect::<Vec<_>>();
-	for chunk in published.chunks(50) {
-		let checked = futures::future::join_all(chunk.iter().map(|&version| async move {
-			crate::utils::fetch_json::<PartialVersionInfo>(
-				&crate::utils::format_url(&format!(
-					"{mod_loader}/v{format_version}/versions/{}.json",
-					version.loader_version
-				)),
-				semaphore,
-			)
-			.await
-			.is_ok_and(|profile| profile.libraries.iter().any(crate::utils::awaits_pinning))
-			.then_some(version)
-		}))
-		.await;
-		unpinned.extend(checked.into_iter().flatten());
-		if unpinned.len() > REPINS_PER_RUN {
-			break;
-		}
-	}
+	let published = versions.iter().filter(|x| in_manifest(x));
+	let unpinned = futures::future::join_all(published.map(|version| async move {
+		let profile = crate::utils::fetch_json::<PartialVersionInfo>(
+			&crate::utils::format_url(&format!(
+				"{mod_loader}/v{format_version}/versions/{}.json",
+				version.loader_version
+			)),
+			semaphore,
+		)
+		.await
+		.ok()?;
+		let broken_natives = profile
+			.libraries
+			.iter()
+			.any(crate::utils::is_unpinned_native);
+		let libraries = profile
+			.libraries
+			.into_iter()
+			.filter(crate::utils::awaits_pinning)
+			.map(|x| x.name)
+			.collect::<Vec<_>>();
 
-	unpinned
+		(broken_natives || !libraries.is_empty()).then_some((version, libraries, broken_natives))
+	}))
+	.await
+	.into_iter()
+	.flatten()
+	.collect::<Vec<_>>();
+
+	let libraries = unpinned.iter().flat_map(|(_, x, _)| x).unique();
+	let missing = futures::future::join_all(libraries.map(|name| async move {
+		crate::utils::is_missing_from_maven(name, semaphore)
+			.await
+			.then(|| name.clone())
+	}))
+	.await
+	.into_iter()
+	.flatten()
+	.collect::<HashSet<_>>();
+	tracing::info!(
+		"{} {mod_loader} profiles await pinning, {} of their libraries are missing from our maven",
+		unpinned.len(),
+		missing.len()
+	);
+
+	missing_first(unpinned, missing)
+}
+
+fn missing_first(
+	unpinned: Vec<(&ForgeVersion, Vec<String>, bool)>,
+	mut missing: HashSet<String>,
+) -> Vec<&ForgeVersion> {
+	let (first, mut rest) = unpinned
+		.into_iter()
+		.partition::<Vec<_>, _>(|(_, libraries, _)| {
+			libraries.iter().filter(|&x| missing.remove(x)).count() > 0
+		});
+	rest.sort_by_key(|&(_, _, broken_natives)| !broken_natives);
+
+	first
+		.into_iter()
+		.chain(rest)
+		.map(|(version, ..)| version)
+		.collect()
 }
 
 fn versions_to_fetch(
@@ -847,4 +895,43 @@ struct ForgeVersion {
 	pub loader_version: String,
 	pub game_version: String,
 	pub installer_url: String,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn missing_jars_come_first_then_broken_natives() {
+		let versions = ["1", "2", "3", "4", "5"].map(|loader_version| ForgeVersion {
+			format_version: 1,
+			raw: loader_version.to_string(),
+			loader_version: loader_version.to_string(),
+			game_version: "1.7.10".to_string(),
+			installer_url: String::new(),
+		});
+		let libraries: [&[&str]; 5] = [
+			&["present"],
+			&["present", "netty", "lang3"],
+			&["netty"],
+			&["lang3", "asm"],
+			&["asm"],
+		];
+		let unpinned = versions
+			.iter()
+			.zip(libraries)
+			.map(|(version, x)| {
+				let libraries = x.iter().map(ToString::to_string).collect();
+				(version, libraries, version.loader_version == "3")
+			})
+			.collect();
+		let missing = ["netty", "lang3", "asm"].map(String::from).into();
+
+		let order = missing_first(unpinned, missing)
+			.into_iter()
+			.map(|x| &*x.loader_version)
+			.collect::<Vec<_>>();
+
+		assert_eq!(order, ["2", "4", "3", "1", "5"]);
+	}
 }

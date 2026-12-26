@@ -311,6 +311,29 @@ pub fn awaits_pinning(library: &Library) -> bool {
 		&& library.url.as_deref() == Some(&*format_url("maven/"))
 }
 
+/// Whether a published profile lists a native without its classifiers. Launchers then ask for a
+/// plain jar, which natives don't have.
+#[must_use]
+pub fn is_unpinned_native(library: &Library) -> bool {
+	is_unpinned(library) && (library.natives.is_some() || library.extract.is_some())
+}
+
+/// Only a 404 counts as missing, so an outage doesn't mark every library.
+pub async fn is_missing_from_maven(name: &str, semaphore: &Arc<Semaphore>) -> bool {
+	let Ok(path) = get_path_from_artifact(name) else {
+		return false;
+	};
+	let Ok(_permit) = semaphore.acquire().await else {
+		return false;
+	};
+
+	REQWEST_CLIENT
+		.head(format_url(&format!("maven/{path}")))
+		.send()
+		.await
+		.is_ok_and(|x| x.status() == reqwest::StatusCode::NOT_FOUND)
+}
+
 pub async fn pin_uploaded(library: &mut Library, bytes: Bytes) -> crate::utils::Result<()> {
 	if !is_unpinned(library) {
 		return Ok(());
