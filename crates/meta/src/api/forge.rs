@@ -361,10 +361,11 @@ async fn fetch(
 					},
 				);
 
-				let mut libraries = install_profile.version_info.libraries;
-				for lib in &mut libraries {
+				let mut libraries = Vec::new();
+				for mut lib in install_profile.version_info.libraries {
 					if lib.name == install_profile.install.path {
-						crate::utils::pin_uploaded(lib, forge_library.clone()).await?;
+						crate::utils::pin_uploaded(&mut lib, forge_library.clone()).await?;
+						libraries.push(lib);
 						continue;
 					}
 
@@ -381,6 +382,8 @@ async fn fetch(
 								maven_url.to_string(),
 							]
 						}
+						// copied from vanilla without the classifiers; keeping it would make
+						// `merge_partial_version` drop vanilla's working entry
 						_ if lib.natives.is_some() || lib.extract.is_some() => continue,
 						_ => vec![
 							"https://libraries.minecraft.net/".to_string(),
@@ -389,13 +392,14 @@ async fn fetch(
 						],
 					};
 					crate::utils::pin_library_from(
-						lib,
+						&mut lib,
 						sources,
 						hashes,
 						semaphore,
 						mirror_artifacts,
 					)
 					.await?;
+					libraries.push(lib);
 				}
 
 				Ok(PartialVersionInfo {
@@ -782,7 +786,8 @@ const BLACKLIST_AFTER: usize = 5;
 const REPINS_PER_RUN: usize = 10;
 
 /// Published versions whose profile still waits for pinning. Rebuilding a profile also mirrors its
-/// libraries, so one version for every jar missing from our maven comes first, then the oldest.
+/// libraries, so one version for every jar missing from our maven comes first, then the versions with
+/// broken natives, then the oldest.
 async fn find_unpinned<'a>(
 	versions: &'a [ForgeVersion],
 	in_manifest: impl Fn(&ForgeVersion) -> bool,
@@ -801,6 +806,10 @@ async fn find_unpinned<'a>(
 		)
 		.await
 		.ok()?;
+		let broken_natives = profile
+			.libraries
+			.iter()
+			.any(crate::utils::is_unpinned_native);
 		let libraries = profile
 			.libraries
 			.into_iter()
@@ -808,14 +817,14 @@ async fn find_unpinned<'a>(
 			.map(|x| x.name)
 			.collect::<Vec<_>>();
 
-		(!libraries.is_empty()).then_some((version, libraries))
+		(broken_natives || !libraries.is_empty()).then_some((version, libraries, broken_natives))
 	}))
 	.await
 	.into_iter()
 	.flatten()
 	.collect::<Vec<_>>();
 
-	let libraries = unpinned.iter().flat_map(|(_, x)| x).unique();
+	let libraries = unpinned.iter().flat_map(|(_, x, _)| x).unique();
 	let missing = futures::future::join_all(libraries.map(|name| async move {
 		crate::utils::is_missing_from_maven(name, semaphore)
 			.await
@@ -835,19 +844,20 @@ async fn find_unpinned<'a>(
 }
 
 fn missing_first(
-	unpinned: Vec<(&ForgeVersion, Vec<String>)>,
+	unpinned: Vec<(&ForgeVersion, Vec<String>, bool)>,
 	mut missing: HashSet<String>,
 ) -> Vec<&ForgeVersion> {
-	let (first, rest) = unpinned
+	let (first, mut rest) = unpinned
 		.into_iter()
-		.partition::<Vec<_>, _>(|(_, libraries)| {
+		.partition::<Vec<_>, _>(|(_, libraries, _)| {
 			libraries.iter().filter(|&x| missing.remove(x)).count() > 0
 		});
+	rest.sort_by_key(|&(_, _, broken_natives)| !broken_natives);
 
 	first
 		.into_iter()
 		.chain(rest)
-		.map(|(version, _)| version)
+		.map(|(version, ..)| version)
 		.collect()
 }
 
@@ -892,7 +902,7 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn one_loader_for_every_missing_jar_comes_first() {
+	fn missing_jars_come_first_then_broken_natives() {
 		let versions = ["1", "2", "3", "4", "5"].map(|loader_version| ForgeVersion {
 			format_version: 1,
 			raw: loader_version.to_string(),
@@ -909,7 +919,11 @@ mod tests {
 		];
 		let unpinned = versions
 			.iter()
-			.zip(libraries.map(|x| x.iter().map(ToString::to_string).collect()))
+			.zip(libraries)
+			.map(|(version, x)| {
+				let libraries = x.iter().map(ToString::to_string).collect();
+				(version, libraries, version.loader_version == "3")
+			})
 			.collect();
 		let missing = ["netty", "lang3", "asm"].map(String::from).into();
 
@@ -918,6 +932,6 @@ mod tests {
 			.map(|x| &*x.loader_version)
 			.collect::<Vec<_>>();
 
-		assert_eq!(order, ["2", "4", "1", "3", "5"]);
+		assert_eq!(order, ["2", "4", "3", "1", "5"]);
 	}
 }
